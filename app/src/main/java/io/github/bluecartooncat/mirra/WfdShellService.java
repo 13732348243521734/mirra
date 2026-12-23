@@ -1,14 +1,21 @@
 package io.github.bluecartooncat.mirra;
 
+import android.content.AttributionSource;
 import android.content.Context;
+import android.content.ContextWrapper;
 import android.content.pm.PackageManager;
 import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Binder;
+import android.os.Build;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Parcel;
 import android.os.Process;
 import android.os.RemoteException;
+
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.annotation.RequiresApi;
 
 import java.lang.reflect.Method;
 import java.util.concurrent.CountDownLatch;
@@ -56,9 +63,12 @@ public class WfdShellService extends Binder {
 
     private synchronized void initialize() throws Exception {
         if (channel != null) return;
-        if (Process.myUid() != 2000 && Process.myUid() != 0)
-            throw new SecurityException("Shizuku is not running as shell/root (UID " + Process.myUid() + ")");
-        shellContext = context.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY);
+        int uid = Process.myUid();
+        if (uid != 2000 && uid != 0)
+            throw new SecurityException("Shizuku is not running as shell/root (UID " + uid + ")");
+        Context baseShellContext = context.createPackageContext("com.android.shell", Context.CONTEXT_IGNORE_SECURITY);
+        String opPackage = uid == 0 ? "root" : "com.android.shell";
+        shellContext = wrapIdentityContext(baseShellContext, uid, opPackage);
         if (shellContext.checkSelfPermission("android.permission.CONFIGURE_WIFI_DISPLAY")
                 != PackageManager.PERMISSION_GRANTED)
             throw new SecurityException("Shell lacks CONFIGURE_WIFI_DISPLAY");
@@ -66,6 +76,38 @@ public class WfdShellService extends Binder {
         if (manager == null) throw new IllegalStateException("Wi-Fi P2P unavailable");
         channel = manager.initialize(shellContext, Looper.getMainLooper(), null);
         if (channel == null) throw new IllegalStateException("Shell P2P channel unavailable");
+    }
+
+    private static Context wrapIdentityContext(Context base, int uid, String opPackage) {
+        return new ContextWrapper(base) {
+            @Override public Context getApplicationContext() {
+                return this;
+            }
+
+            @Override public String getOpPackageName() {
+                return opPackage;
+            }
+
+            @Override public String getPackageName() {
+                return opPackage;
+            }
+
+            @Nullable
+            @Override public String getAttributionTag() {
+                return null;
+            }
+
+            @NonNull
+            @RequiresApi(Build.VERSION_CODES.S)
+            @Override public AttributionSource getAttributionSource() {
+                AttributionSource.Builder builder = new AttributionSource.Builder(uid)
+                        .setPackageName(opPackage);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    builder.setPid(Process.myPid());
+                }
+                return builder.build();
+            }
+        };
     }
 
     private synchronized String setWfd(boolean enabled) throws Exception {
