@@ -17,6 +17,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** H.264 surface encoder and minimal MPEG-TS/RTP (MP2T payload type 33) sender. */
 public class RTPStreamer {
     private static final String TAG = "RTPStreamer";
+    private static final int PID_PAT = 0x0000;
+    private static final int PID_PMT = 0x0100;
+    private static final int PID_PCR = 0x1000;
+    private static final int PID_VIDEO = 0x1011;
+    private static final int PID_AUDIO = 0x1100;
+    private static final long PAT_PMT_INTERVAL_NANOS = 80_000_000L;
     private final String clientIp;
     private final int clientPort;
     private final int width, height, frameRate;
@@ -37,7 +43,7 @@ public class RTPStreamer {
     private ScrcpyVideoDecoder scrcpyDecoder;
     private DatagramSocket socket;
     private DatagramSocket rtcpSocket;
-    private long rtpPackets, rtpOctets, lastReportNanos;
+    private long rtpPackets, rtpOctets, lastReportNanos, lastPatPmtNanos;
     private Thread worker;
     private byte[] codecConfig;
 
@@ -93,7 +99,9 @@ public class RTPStreamer {
             running.set(true);
             worker = new Thread(this::drain, "MiracastEncoder");
             worker.start();
-            Log.i(TAG, "Streaming " + width + "x" + height + "p" + frameRate + " H.264 MPEG-TS/RTP to " + clientIp + ":" + clientPort);
+            String localAddr = socket.getLocalAddress() != null ? socket.getLocalAddress().getHostAddress() : "?";
+            Log.i(TAG, "Streaming " + width + "x" + height + "p" + frameRate + " H.264 MPEG-TS/RTP from "
+                    + localAddr + ":" + socket.getLocalPort() + " to " + clientIp + ":" + clientPort);
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Unable to start screen streaming", e);
@@ -151,23 +159,20 @@ public class RTPStreamer {
 
     private void sendAccessUnit(InetAddress dest, byte[] data, long us, boolean key) throws Exception {
         long pts = (us * 90 / 1000) & 0x1ffffffffL;
+        long now = System.nanoTime();
         ByteArrayOutputStream packets = new ByteArrayOutputStream();
-        if (key) {
-            section(packets, 0, new byte[]{0, (byte) 0xb0, 13, 0, 1, (byte) 0xc1, 0, 0, 0, 1, (byte) 0xe1, 0});
-            if (audioEnabled) {
-                section(packets, 256, new byte[]{2, (byte) 0xb0, 23, 0, 1, (byte) 0xc1, 0, 0,
-                        (byte) 0xe1, 1, (byte) 0xf0, 0, 0x1b, (byte) 0xe1, 1, (byte) 0xf0, 0,
-                        (byte) 0x83, (byte) 0xe1, 2, (byte) 0xf0, 0});
-            } else {
-                section(packets, 256, new byte[]{2, (byte) 0xb0, 18, 0, 1, (byte) 0xc1, 0, 0, (byte) 0xe1, 1, (byte) 0xf0, 0, 0x1b, (byte) 0xe1, 1, (byte) 0xf0, 0});
-            }
+        if (key || lastPatPmtNanos == 0 || now - lastPatPmtNanos >= PAT_PMT_INTERVAL_NANOS) {
+            emitPat(packets);
+            emitPmt(packets);
+            lastPatPmtNanos = now;
         }
+        emitPcr(packets, pts);
         ByteArrayOutputStream pes = new ByteArrayOutputStream();
         pes.write(new byte[]{0, 0, 1, (byte) 0xe0, 0, 0, (byte) 0x80, (byte) 0x80, 5,
                 (byte) (0x21 | ((pts >> 29) & 0x0e)), (byte) (pts >> 22),
                 (byte) (1 | ((pts >> 14) & 0xfe)), (byte) (pts >> 7), (byte) (1 | ((pts << 1) & 0xfe))});
         pes.write(data);
-        packetize(packets, 257, pes.toByteArray(), true, pts);
+        packetize(packets, PID_VIDEO, pes.toByteArray(), false, pts);
         if (audioEnabled) {
             if (nextAudioUs < 0) {
                 nextAudioUs = us;
@@ -187,14 +192,15 @@ public class RTPStreamer {
                 byte[] pcm = source != null ? source.nextAudioBlock()
                         : audioCapture == null ? new byte[PlaybackAudioCapture.BLOCK_BYTES] : audioCapture.nextBlock();
                 int pcmBytes = pcm.length;
+                int numAUs = pcmBytes / 320; // WFD 1.0 LPCM: 80 stereo 16-bit frames (320 bytes) per AU
                 int pesLength = 8 + 4 + pcmBytes;
                 audio.write(new byte[]{0, 0, 1, (byte) 0xbd, (byte) (pesLength >> 8), (byte) pesLength,
                         (byte) 0x80, (byte) 0x80, 5, (byte) (0x21 | ((audioPts >> 29) & 0x0e)),
                         (byte) (audioPts >> 22), (byte) (1 | ((audioPts >> 14) & 0xfe)),
                         (byte) (audioPts >> 7), (byte) (1 | ((audioPts << 1) & 0xfe)),
-                        (byte) (pcmBytes >> 8), (byte) pcmBytes, 0x31, 0x40});
+                        (byte) 0xa0, (byte) numAUs, 0x00, 0x11});
                 audio.write(pcm);
-                packetize(packets, 258, audio.toByteArray(), false, audioPts);
+                packetize(packets, PID_AUDIO, audio.toByteArray(), false, audioPts);
                 nextAudioUs += 10_000;
             }
         }
@@ -210,11 +216,80 @@ public class RTPStreamer {
             rtpPackets++;
             rtpOctets += len;
         }
-        long now = System.nanoTime();
         if (now - lastReportNanos >= 5_000_000_000L) {
             sendSenderReport(dest, pts);
             lastReportNanos = now;
         }
+    }
+
+    private void emitPat(ByteArrayOutputStream out) {
+        byte[] pat = new byte[]{
+                0x00, (byte) 0xb0, 0x0d, 0x00, 0x01, (byte) 0xc1, 0x00, 0x00,
+                0x00, 0x01, (byte) (0xe0 | (PID_PMT >> 8)), (byte) PID_PMT
+        };
+        section(out, PID_PAT, pat);
+    }
+
+    private void emitPmt(ByteArrayOutputStream out) {
+        byte[] sps = extractSpsProfileLevel();
+        ByteArrayOutputStream pmt = new ByteArrayOutputStream();
+        pmt.write(0x02);
+        pmt.write(0x00); // section_length high placeholder
+        pmt.write(0x00); // section_length low placeholder
+        pmt.write(0x00); pmt.write(0x01); // program_number = 1
+        pmt.write(0xc1); // version = 0, current_next = 1
+        pmt.write(0x00); pmt.write(0x00); // section_number, last_section_number
+        pmt.write(0xe0 | (PID_PCR >> 8)); pmt.write(PID_PCR & 0xff); // PCR_PID = 0x1000
+        pmt.write(0xf0); pmt.write(0x00); // program_info_length = 0
+        // Video ES: H.264/AVC on WFD PID 0x1011 with AVC video (40) + AVC timing/HRD (42) descriptors
+        pmt.write(0x1b);
+        pmt.write(0xe0 | (PID_VIDEO >> 8)); pmt.write(PID_VIDEO & 0xff);
+        pmt.write(0xf0); pmt.write(0x0a); // ES_info_length = 10
+        pmt.write(40); pmt.write(4); pmt.write(sps[0]); pmt.write(sps[1]); pmt.write(sps[2]); pmt.write(0x3f);
+        pmt.write(42); pmt.write(2); pmt.write(0x7e); pmt.write(0x1f);
+        if (audioEnabled) {
+            // Audio ES: WFD LPCM on PID 0x1100 with WFD LPCM descriptor (0x83): 48 kHz stereo
+            pmt.write(0x83);
+            pmt.write(0xe0 | (PID_AUDIO >> 8)); pmt.write(PID_AUDIO & 0xff);
+            pmt.write(0xf0); pmt.write(0x04); // ES_info_length = 4
+            pmt.write(0x83); pmt.write(2); pmt.write(0x46); pmt.write(0x2f);
+        }
+        byte[] bytes = pmt.toByteArray();
+        int sectionLength = (bytes.length - 3) + 4; // includes 4-byte CRC32
+        bytes[1] = (byte) (0xb0 | ((sectionLength >> 8) & 0x0f));
+        bytes[2] = (byte) (sectionLength & 0xff);
+        section(out, PID_PMT, bytes);
+    }
+
+    private byte[] extractSpsProfileLevel() {
+        byte[] csd = codecConfig;
+        if (csd != null) {
+            for (int i = 0; i + 7 < csd.length; i++) {
+                if (csd[i] == 0 && csd[i + 1] == 0 && csd[i + 2] == 0 && csd[i + 3] == 1
+                        && (csd[i + 4] & 0x1f) == 7) {
+                    return new byte[]{csd[i + 5], csd[i + 6], csd[i + 7]};
+                }
+            }
+        }
+        return new byte[]{0x42, (byte) 0xc0, 0x2a}; // Constrained Baseline Level 4.2 fallback
+    }
+
+    private void emitPcr(ByteArrayOutputStream out, long pts) {
+        byte[] ts = new byte[188];
+        Arrays.fill(ts, (byte) 0xff);
+        ts[0] = 0x47;
+        ts[1] = (byte) (PID_PCR >> 8);
+        ts[2] = (byte) (PID_PCR & 0xff);
+        ts[3] = 0x20; // adaptation field only, continuity counter does not increment
+        ts[4] = (byte) 183;
+        ts[5] = 0x10; // PCR_flag = 1
+        ts[6] = (byte) (pts >> 25);
+        ts[7] = (byte) (pts >> 17);
+        ts[8] = (byte) (pts >> 9);
+        ts[9] = (byte) (pts >> 1);
+        ts[10] = (byte) (((pts & 1) << 7) | 0x7e);
+        ts[11] = 0;
+        out.write(ts, 0, ts.length);
     }
 
     private void sendSenderReport(InetAddress dest, long rtpTimestamp) throws Exception {
@@ -236,16 +311,24 @@ public class RTPStreamer {
         rtcpSocket.send(new DatagramPacket(packet, packet.length, dest, clientPort + 1));
     }
 
-    private void section(ByteArrayOutputStream out, int pid, byte[] section) throws Exception {
+    private void section(ByteArrayOutputStream out, int pid, byte[] section) {
         int crc = 0xffffffff;
         for (byte b : section) {
             crc ^= (b & 255) << 24;
             for (int i = 0; i < 8; i++) crc = (crc << 1) ^ ((crc & 0x80000000) != 0 ? 0x04c11db7 : 0);
         }
-        ByteArrayOutputStream payload = new ByteArrayOutputStream();
-        payload.write(0); payload.write(section);
-        for (int i = 3; i >= 0; i--) payload.write(crc >> (8 * i));
-        packetize(out, pid, payload.toByteArray(), false, 0);
+        // Standard ISO 13818-1 PSI TS packet: payload-only (0x10), pointer_field=0, trailing 0xff stuffing.
+        byte[] ts = new byte[188];
+        Arrays.fill(ts, (byte) 0xff);
+        ts[0] = 0x47;
+        ts[1] = (byte) (0x40 | (pid >> 8));
+        ts[2] = (byte) (pid & 0xff);
+        ts[3] = (byte) (0x10 | (continuity[pid]++ & 15));
+        ts[4] = 0x00; // pointer_field
+        System.arraycopy(section, 0, ts, 5, section.length);
+        int crcOffset = 5 + section.length;
+        for (int i = 0; i < 4; i++) ts[crcOffset + i] = (byte) (crc >> (24 - 8 * i));
+        out.write(ts, 0, ts.length);
     }
 
     private void packetize(ByteArrayOutputStream out, int pid, byte[] payload, boolean pcr, long pts) {
