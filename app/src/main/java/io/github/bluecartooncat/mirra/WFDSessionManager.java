@@ -3,6 +3,7 @@ package io.github.bluecartooncat.mirra;
 
 import java.io.IOException;
 import java.net.DatagramSocket;
+import java.net.InetAddress;
 
 /** Owns the transport and encoder for one Wi-Fi Display session. */
 public class WFDSessionManager {
@@ -10,6 +11,7 @@ public class WFDSessionManager {
     private static final int RTP_PORT = 5000;
     private static final int RTCP_PORT = 5001;
 
+    private final InetAddress bindAddress;
     private RTPStreamer streamer;
     private VideoNegotiator.Selection videoSelection;
     private DatagramSocket rtpSocket;
@@ -24,8 +26,9 @@ public class WFDSessionManager {
     private final VideoModePreferences.CustomMode customMode;
     private final java.util.function.Consumer<VideoNegotiator.Selection> onPlaybackStarted;
 
-    public WFDSessionManager(boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
+    public WFDSessionManager(InetAddress bindAddress, boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
                              java.util.function.Consumer<VideoNegotiator.Selection> onPlaybackStarted) {
+        this.bindAddress = bindAddress;
         this.captureAudio = captureAudio;
         this.externalDisplay = externalDisplay;
         this.disabledModes = disabledModes;
@@ -95,9 +98,9 @@ public class WFDSessionManager {
     /** Reserve advertised source ports before acknowledging SETUP. */
     public synchronized void prepareTransport() throws IOException {
         if (rtpSocket != null && !rtpSocket.isClosed()) return;
-        rtpSocket = new DatagramSocket(RTP_PORT);
+        rtpSocket = new DatagramSocket(RTP_PORT, bindAddress);
         try {
-            rtcpSocket = new DatagramSocket(RTCP_PORT);
+            rtcpSocket = new DatagramSocket(RTCP_PORT, bindAddress);
         } catch (IOException e) {
             rtpSocket.close();
             rtpSocket = null;

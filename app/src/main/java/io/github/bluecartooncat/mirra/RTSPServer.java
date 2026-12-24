@@ -27,7 +27,7 @@ public class RTSPServer {
         this.bindAddress = bindAddress;
         this.onBindFailed = onBindFailed;
         executorService = Executors.newCachedThreadPool();
-        sessionManager = new WFDSessionManager(captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted);
+        sessionManager = new WFDSessionManager(bindAddress, captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted);
         this.onNoCompatibleVideo = onNoCompatibleVideo;
     }
     private final Runnable onNoCompatibleVideo;
