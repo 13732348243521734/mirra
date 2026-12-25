@@ -51,6 +51,10 @@ android {
     }
     // Lets unit tests run code that logs through android.util.Log.
     testOptions.unitTests.returnDefaultValues = true
+    lint {
+        // Findings that existed before lint ran in CI; new ones fail the build.
+        baseline = file('lint-baseline.xml')
+    }
 }
 
 dependencies {
