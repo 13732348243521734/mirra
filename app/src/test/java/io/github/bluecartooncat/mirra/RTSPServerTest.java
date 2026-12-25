@@ -22,7 +22,11 @@ public class RTSPServerTest {
         // An uncaught exception on any thread would crash the Android app.
         previousHandler = Thread.getDefaultUncaughtExceptionHandler();
         Thread.setDefaultUncaughtExceptionHandler((thread, error) -> crashes.add(error));
-        server = new RTSPServer(InetAddress.getLoopbackAddress(), 0, session, null, null);
+        startServer(null);
+    }
+
+    private void startServer(InetAddress sinkAddress) throws Exception {
+        server = new RTSPServer(InetAddress.getLoopbackAddress(), sinkAddress, 0, session, null, null);
         server.start();
         await("server is listening", () -> server.getLocalPort() > 0);
     }
@@ -107,6 +111,52 @@ public class RTSPServerTest {
                 assertEquals(461, sink.request("SETUP", "Transport: RTP/AVP/UDP;unicast;client_port=" + port + "\r\n", null).status);
             assertEquals(0, session.count("prepare"));
         }
+    }
+
+    @Test public void secondDeviceCannotDisturbPlayback() throws Exception {
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            try (FakeSink intruder = new FakeSink(server.getLocalPort(), "127.0.0.2")) { intruder.assertClosed(); }
+            try (FakeSink again = connect()) { again.assertClosed(); }
+            assertEquals(200, sink.request("GET_PARAMETER", "", null).status);
+            assertEquals(0, session.count("stop"));
+        }
+    }
+
+    @Test public void secondDeviceCannotTakeOverNegotiation() throws Exception {
+        try (FakeSink sink = connect()) {
+            sink.exchangeOptions();
+            try (FakeSink intruder = new FakeSink(server.getLocalPort(), "127.0.0.2")) { intruder.assertClosed(); }
+            sink.reply(sink.expect("GET_PARAMETER"), FakeSink.CAPABILITIES);
+            sink.expect("SET_PARAMETER");
+        }
+    }
+
+    @Test public void onlySelectedDisplayMayConnect() throws Exception {
+        server.stop();
+        startServer(InetAddress.getByName("127.0.0.3"));
+        try (FakeSink intruder = connect()) { intruder.assertClosed(); }
+        try (FakeSink sink = new FakeSink(server.getLocalPort(), "127.0.0.3")) { sink.startPlayback(); }
+    }
+
+    @Test public void displayCanStartOverDuringNegotiation() throws Exception {
+        try (FakeSink first = connect()) {
+            first.negotiate();
+            try (FakeSink second = connect()) {
+                second.startPlayback();
+                first.assertClosed();
+            }
+        }
+        assertEquals(1, session.count("start"));
+    }
+
+    @Test public void nextDisplayCanConnectAfterTeardown() throws Exception {
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            assertEquals(200, sink.request("TEARDOWN", "", null).status);
+            sink.assertClosed();
+        }
+        try (FakeSink sink = new FakeSink(server.getLocalPort(), "127.0.0.2")) { sink.startPlayback(); }
     }
 
     @Test public void rejectsPlayForUnknownSession() throws Exception {

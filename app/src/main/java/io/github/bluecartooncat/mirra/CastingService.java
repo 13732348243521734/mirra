@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.wifi.p2p.WifiP2pInfo;
 import android.net.wifi.p2p.WifiP2pManager;
 import android.os.Build;
 import android.os.IBinder;
@@ -33,6 +34,7 @@ public class CastingService extends Service {
     private final Runnable connectionTimeout = () -> stopInternal(getString(R.string.connection_failed), getString(R.string.connection_timeout));
     private final Runnable playbackTimeout = () -> stopInternal(getString(R.string.connection_failed), getString(R.string.connection_playback_timeout));
     private String deviceName;
+    private String deviceAddress;
     private boolean captureAudio;
     private boolean externalDisplay;
     private final BroadcastReceiver receiver = new BroadcastReceiver() {
@@ -72,7 +74,7 @@ public class CastingService extends Service {
                         handler.removeCallbacks(connectionTimeout);
                         handler.postDelayed(playbackTimeout, 30000);
                     }
-                    resolveP2pAddress();
+                    resolveP2pAddress(info);
                 } else if (!info.groupFormed && groupWasFormed) {
                     stopInternal(getString(R.string.casting_ended), getString(R.string.display_disconnected));
                 }
@@ -82,7 +84,7 @@ public class CastingService extends Service {
         }
     }
 
-    private void resolveP2pAddress() {
+    private void resolveP2pAddress(WifiP2pInfo info) {
         if (resolvingInterface || !sessionActive || stopping || server != null) return;
         resolvingInterface = true;
         try {
@@ -114,7 +116,7 @@ public class CastingService extends Service {
                 }
                 int disabledModes = VideoModePreferences.getDisabled(this);
                 boolean forceSinkLevels = VideoModePreferences.forceSinkLevels(this);
-                server = new RTSPServer(address, captureAudio, externalDisplay, disabledModes, forceSinkLevels, VideoModePreferences.customMode(this), selection ->
+                server = new RTSPServer(address, findSinkAddress(info, group), captureAudio, externalDisplay, disabledModes, forceSinkLevels, VideoModePreferences.customMode(this), selection ->
                         handler.post(() -> {
                             if (!sessionActive || stopping) return;
                             handler.removeCallbacks(playbackTimeout);
@@ -138,9 +140,17 @@ public class CastingService extends Service {
         }
     }
 
+    /** The display's address is only known in advance when it owns the group. */
+    private java.net.InetAddress findSinkAddress(WifiP2pInfo info, android.net.wifi.p2p.WifiP2pGroup group) {
+        if (info.isGroupOwner || group.getOwner() == null || deviceAddress == null
+                || !deviceAddress.equalsIgnoreCase(group.getOwner().deviceAddress)) return null;
+        return info.groupOwnerAddress;
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent == null || intent.getStringExtra("deviceAddress") == null) { stopSelf(); return START_NOT_STICKY; }
         String address = intent.getStringExtra("deviceAddress");
+        deviceAddress = address;
         deviceName = intent.getStringExtra("deviceName");
         captureAudio = intent.getBooleanExtra("captureAudio", false);
         externalDisplay = intent.getBooleanExtra("externalDisplay", false);

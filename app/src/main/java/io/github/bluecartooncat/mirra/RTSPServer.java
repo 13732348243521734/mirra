@@ -15,22 +15,29 @@ public class RTSPServer {
     private ExecutorService executorService;
     private volatile boolean isRunning = false;
     private WFDSessionManager sessionManager;
-    private final Set<Socket> clients = Collections.synchronizedSet(new HashSet<>());
+    /** How long a reconnecting display may wait for its previous connection to shut down. */
+    private static final long REPLACE_TIMEOUT_MS = 5000;
+    private final Object clientLock = new Object();
+    /** The one connection that controls the session; guarded by clientLock. */
+    private RTSPClientHandler activeClient;
+    /** Address of the selected display, or null if it is not known. */
+    private final InetAddress sinkAddress;
     private final InetAddress bindAddress;
     private final Runnable onBindFailed;
     
-    public RTSPServer(InetAddress bindAddress, boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
+    public RTSPServer(InetAddress bindAddress, InetAddress sinkAddress, boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
                       java.util.function.Consumer<VideoNegotiator.Selection> onPlaybackStarted,
                       Runnable onNoCompatibleVideo, Runnable onBindFailed) {
-        this(requireP2pAddress(bindAddress), RTSP_PORT,
+        this(requireP2pAddress(bindAddress), sinkAddress, RTSP_PORT,
                 new WFDSessionManager(bindAddress, captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted),
                 onNoCompatibleVideo, onBindFailed);
     }
 
     /** Lets tests supply the port and a session that needs no encoder. */
-    RTSPServer(InetAddress bindAddress, int port, WFDSessionManager sessionManager,
+    RTSPServer(InetAddress bindAddress, InetAddress sinkAddress, int port, WFDSessionManager sessionManager,
                Runnable onNoCompatibleVideo, Runnable onBindFailed) {
         this.bindAddress = bindAddress;
+        this.sinkAddress = sinkAddress;
         this.port = port;
         this.sessionManager = sessionManager;
         this.onNoCompatibleVideo = onNoCompatibleVideo;
@@ -86,12 +93,67 @@ public class RTSPServer {
         });
     }
     
+    /** Only one connection, from the selected display, may control the screen. */
     private void handleClient(Socket socket) {
-        clients.add(socket);
-        executorService.execute(() -> {
-            try { new RTSPClientHandler(socket, sessionManager, onNoCompatibleVideo).run(); }
-            finally { clients.remove(socket); }
-        });
+        RTSPClientHandler client = new RTSPClientHandler(socket, sessionManager, onNoCompatibleVideo);
+        if (!claimSession(client)) {
+            Log.w(TAG, "Rejected an additional RTSP connection");
+            closeQuietly(socket);
+            return;
+        }
+        try {
+            executorService.execute(() -> {
+                try { client.run(); }
+                finally { releaseSession(client); }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            // stop() ran in between.
+            closeQuietly(socket);
+            releaseSession(client);
+        }
+    }
+
+    private boolean claimSession(RTSPClientHandler client) {
+        InetAddress address = client.socket.getInetAddress();
+        if (sinkAddress != null && !sinkAddress.equals(address)) return false;
+        synchronized (clientLock) {
+            // A display that lost its connection during negotiation may start over.
+            // Once playback has started, the single-use screen capture is already spent.
+            if (activeClient != null) {
+                boolean sameDisplay = address.equals(activeClient.socket.getInetAddress());
+                if (!activeClient.tornDown && (activeClient.playing || !sameDisplay)) return false;
+                closeQuietly(activeClient.socket);
+                long deadline = System.nanoTime() + REPLACE_TIMEOUT_MS * 1_000_000;
+                while (activeClient != null) {
+                    long remaining = (deadline - System.nanoTime()) / 1_000_000;
+                    if (remaining <= 0) return false;
+                    try {
+                        clientLock.wait(remaining);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return false;
+                    }
+                }
+            }
+            if (!isRunning) return false;
+            activeClient = client;
+            return true;
+        }
+    }
+
+    private void releaseSession(RTSPClientHandler client) {
+        synchronized (clientLock) {
+            if (activeClient == client) activeClient = null;
+            clientLock.notifyAll();
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException e) {
+            Log.w(TAG, "Error closing RTSP connection", e);
+        }
     }
     
     public synchronized void stop() {
@@ -103,8 +165,8 @@ public class RTSPServer {
         } catch (IOException e) {
             Log.e(TAG, "Error closing server socket", e);
         }
-        synchronized (clients) {
-            for (Socket client : clients) try { client.close(); } catch (IOException ignored) { }
+        synchronized (clientLock) {
+            if (activeClient != null) closeQuietly(activeClient.socket);
         }
         sessionManager.stopStreaming();
         executorService.shutdown();
@@ -132,6 +194,7 @@ public class RTSPServer {
         private final Set<String> keepaliveRequests = java.util.concurrent.ConcurrentHashMap.newKeySet();
         private java.util.concurrent.ScheduledExecutorService keepalive;
         private volatile boolean tornDown;
+        private volatile boolean playing;
         
         public RTSPClientHandler(Socket socket, WFDSessionManager sessionManager, Runnable onNoCompatibleVideo) {
             this.socket = socket;
@@ -145,6 +208,7 @@ public class RTSPServer {
                 reader = new BufferedInputStream(socket.getInputStream());
                 writer = new DataOutputStream(socket.getOutputStream());
                 sessionManager.setClientAddress(socket.getInetAddress().getHostAddress());
+                sessionManager.setAudioEnabled(false);
                 
                 // Send initial OPTIONS request to establish WFD support
                 sendInitialOptions();
@@ -378,6 +442,7 @@ public class RTSPServer {
             } else if (!sessionManager.startStreaming()) {
                 sendResponse("503 Service Unavailable", cseq, null);
             } else {
+                playing = true;
                 sendResponse("200 OK", cseq, headers);
                 sessionManager.notifyPlaybackStarted();
                 startKeepalive();

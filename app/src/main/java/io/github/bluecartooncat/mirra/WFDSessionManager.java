@@ -106,7 +106,7 @@ public class WFDSessionManager {
         }
     }
 
-    public boolean startStreaming() {
+    public synchronized boolean startStreaming() {
         if (clientAddress == null || videoSelection == null) {
             Log.e(TAG, "Cannot start: receiver or video format is missing");
             return false;
@@ -121,11 +121,11 @@ public class WFDSessionManager {
         return streamer.start();
     }
 
-    public void pauseStreaming() {
+    public synchronized void pauseStreaming() {
         if (streamer != null) streamer.pause();
     }
 
-    public void stopStreaming() {
+    public synchronized void stopStreaming() {
         if (streamer != null) {
             streamer.stop();
             streamer = null;
