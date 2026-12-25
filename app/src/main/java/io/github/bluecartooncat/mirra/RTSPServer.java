@@ -22,14 +22,32 @@ public class RTSPServer {
     public RTSPServer(InetAddress bindAddress, boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
                       java.util.function.Consumer<VideoNegotiator.Selection> onPlaybackStarted,
                       Runnable onNoCompatibleVideo, Runnable onBindFailed) {
-        if (bindAddress == null || bindAddress.isAnyLocalAddress() || bindAddress.isLoopbackAddress())
-            throw new IllegalArgumentException("A specific Wi-Fi Direct address is required");
+        this(requireP2pAddress(bindAddress), RTSP_PORT,
+                new WFDSessionManager(bindAddress, captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted),
+                onNoCompatibleVideo, onBindFailed);
+    }
+
+    /** Lets tests supply the port and a session that needs no encoder. */
+    RTSPServer(InetAddress bindAddress, int port, WFDSessionManager sessionManager,
+               Runnable onNoCompatibleVideo, Runnable onBindFailed) {
         this.bindAddress = bindAddress;
+        this.port = port;
+        this.sessionManager = sessionManager;
+        this.onNoCompatibleVideo = onNoCompatibleVideo;
         this.onBindFailed = onBindFailed;
         executorService = Executors.newCachedThreadPool();
-        sessionManager = new WFDSessionManager(bindAddress, captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted);
-        this.onNoCompatibleVideo = onNoCompatibleVideo;
     }
+
+    private static InetAddress requireP2pAddress(InetAddress address) {
+        if (address == null || address.isAnyLocalAddress() || address.isLoopbackAddress())
+            throw new IllegalArgumentException("A specific Wi-Fi Direct address is required");
+        return address;
+    }
+
+    /** Port the server listens on, or -1 while it is not listening. */
+    synchronized int getLocalPort() { return serverSocket == null ? -1 : serverSocket.getLocalPort(); }
+
+    private final int port;
     private final Runnable onNoCompatibleVideo;
     
     public synchronized void start() {
@@ -38,7 +56,7 @@ public class RTSPServer {
         
         executorService.execute(() -> {
             try {
-                ServerSocket listeningSocket = new ServerSocket(RTSP_PORT, 50, bindAddress);
+                ServerSocket listeningSocket = new ServerSocket(port, 50, bindAddress);
                 synchronized (this) {
                     if (!isRunning) {
                         listeningSocket.close();
@@ -46,7 +64,7 @@ public class RTSPServer {
                     }
                     serverSocket = listeningSocket;
                 }
-                Log.i(TAG, "RTSP Server started on " + bindAddress.getHostAddress() + ":" + RTSP_PORT);
+                Log.i(TAG, "RTSP Server started on " + bindAddress.getHostAddress() + ":" + listeningSocket.getLocalPort());
                 
                 while (isRunning && !Thread.currentThread().isInterrupted()) {
                     try {
@@ -96,7 +114,7 @@ public class RTSPServer {
         private final Socket socket;
         private final WFDSessionManager sessionManager;
         private final Runnable onNoCompatibleVideo;
-        private BufferedReader reader;
+        private InputStream reader;
         private DataOutputStream writer;
         private int cseq = 0;
         private int pendingCseq;
@@ -124,7 +142,7 @@ public class RTSPServer {
         @Override
         public void run() {
             try {
-                reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
+                reader = new BufferedInputStream(socket.getInputStream());
                 writer = new DataOutputStream(socket.getOutputStream());
                 sessionManager.setClientAddress(socket.getInetAddress().getHostAddress());
                 
@@ -132,15 +150,22 @@ public class RTSPServer {
                 sendInitialOptions();
                 
                 while (!Thread.currentThread().isInterrupted()) {
-                    RTSPRequest request = parseRequest();
-                    if (request == null) break;
+                    RtspMessage message;
+                    try {
+                        message = RtspMessage.read(reader);
+                    } catch (ProtocolException e) {
+                        // The next message boundary is unknown, so the connection cannot continue.
+                        sendResponse("400 Bad Request", null, null);
+                        throw e;
+                    }
+                    if (message == null) break;
                     
-                    if (request.method.startsWith("RTSP/")) {
-                        Log.i(TAG, "Received RTSP response: " + request.method + " "
-                                + request.uri + " " + request.version);
-                        handleResponse(request);
+                    if (message.isResponse()) {
+                        Log.i(TAG, "Received RTSP response: " + message.status);
+                        handleResponse(message);
                     } else {
-                        handleRequest(request);
+                        Log.i(TAG, "RTSP " + message.method);
+                        handleRequest(message);
                         if (tornDown) break;
                     }
                 }
@@ -176,45 +201,7 @@ public class RTSPServer {
             Log.d(TAG, "Sent initial OPTIONS request");
         }
         
-        private RTSPRequest parseRequest() throws IOException {
-            String requestLine = reader.readLine();
-            if (requestLine == null) return null;
-            
-            Log.i(TAG, "RTSP " + requestLine);
-            
-            Map<String, String> headers = new HashMap<>();
-            String line;
-            while ((line = reader.readLine()) != null && !line.isEmpty()) {
-                int colonIdx = line.indexOf(':');
-                if (colonIdx > 0) {
-                    String key = line.substring(0, colonIdx).trim();
-                    String value = line.substring(colonIdx + 1).trim();
-                    headers.put(key, value);
-                }
-            }
-            
-            String body = null;
-            if (headers.containsKey("Content-Length")) {
-                int contentLength = Integer.parseInt(headers.get("Content-Length"));
-                if (contentLength > 0) {
-                    char[] buffer = new char[contentLength];
-                    int offset = 0;
-                    while (offset < contentLength) {
-                        int count = reader.read(buffer, offset, contentLength - offset);
-                        if (count < 0) throw new EOFException("Incomplete RTSP body");
-                        offset += count;
-                    }
-                    body = new String(buffer);
-                }
-            }
-            
-            String[] parts = requestLine.split(" ");
-            if (parts.length < 3) return null;
-            
-            return new RTSPRequest(parts[0], parts[1], parts[2], headers, body);
-        }
-        
-        private void handleRequest(RTSPRequest request) throws IOException {
+        private void handleRequest(RtspMessage request) throws IOException {
             String method = request.method;
             String cseqStr = request.headers.get("CSeq");
             
@@ -237,7 +224,7 @@ public class RTSPServer {
             }
         }
         
-        private void handleOptions(RTSPRequest request, String cseq) throws IOException {
+        private void handleOptions(RtspMessage request, String cseq) throws IOException {
             String publicMethods = "org.wfa.wfd1.0, OPTIONS, GET_PARAMETER, SET_PARAMETER, SETUP, PLAY, PAUSE, TEARDOWN";
             Map<String, String> headers = new HashMap<>();
             headers.put("Public", publicMethods);
@@ -267,17 +254,17 @@ public class RTSPServer {
             }
         }
 
-        private void handleResponse(RTSPRequest response) throws IOException {
+        private void handleResponse(RtspMessage response) throws IOException {
             String responseCseq = response.headers.get("CSeq");
             if (responseCseq != null && keepaliveRequests.remove(responseCseq)) {
-                if (!"200".equals(response.uri)) Log.w(TAG, "RTSP keepalive rejected: " + response.uri);
+                if (response.status != 200) Log.w(TAG, "RTSP keepalive rejected: " + response.status);
                 return;
             }
-            if (!Integer.toString(pendingCseq).equals(response.headers.get("CSeq"))) {
-                Log.w(TAG, "Ignoring unexpected response CSeq=" + response.headers.get("CSeq"));
+            if (pendingMethod == null || !Integer.toString(pendingCseq).equals(responseCseq)) {
+                Log.w(TAG, "Ignoring unexpected response CSeq=" + responseCseq);
                 return;
             }
-            if (!"200".equals(response.uri)) throw new IOException("Sink rejected " + pendingMethod + ": " + response.uri);
+            if (response.status != 200) throw new IOException("Sink rejected " + pendingMethod + ": " + response.status);
             String method = pendingMethod;
             pendingMethod = null;
             if ("OPTIONS".equals(method)) {
@@ -289,7 +276,7 @@ public class RTSPServer {
                 java.util.regex.Matcher audio = java.util.regex.Pattern.compile("(?im)^wfd_audio_codecs:[ \\t]*([^\\r\\n]+)").matcher(response.body);
                 if (audio.find()) {
                     Log.i(TAG, "Receiver audio capabilities: " + audio.group(1));
-                    java.util.regex.Matcher lpcm = java.util.regex.Pattern.compile("(?i)\\bLPCM\\s+([0-9a-f]+)").matcher(audio.group(1));
+                    java.util.regex.Matcher lpcm = java.util.regex.Pattern.compile("(?i)\\bLPCM\\s+([0-9a-f]{1,8})\\b").matcher(audio.group(1));
                     if (lpcm.find() && (Long.parseLong(lpcm.group(1), 16) & 2) != 0) {
                         selectedAudio = "LPCM 00000002 00";
                         sessionManager.setAudioEnabled(true);
@@ -298,8 +285,8 @@ public class RTSPServer {
                 }
                 java.util.regex.Matcher ports = java.util.regex.Pattern.compile("(?im)^wfd_client_rtp_ports:\\s*\\S+\\s+(\\d+)").matcher(response.body);
                 if (!ports.find()) throw new IOException("Sink did not provide RTP port");
-                sinkRtpPort = Integer.parseInt(ports.group(1));
-                if (sinkRtpPort < 1 || sinkRtpPort > 65534) throw new IOException("Invalid sink RTP port " + sinkRtpPort);
+                sinkRtpPort = RtspMessage.parseNumber(ports.group(1), 65534);
+                if (sinkRtpPort < 1) throw new IOException("Invalid sink RTP port " + ports.group(1));
                 java.util.regex.Matcher video = java.util.regex.Pattern.compile("(?im)^wfd_video_formats:[ \\t]*([^\\r\\n]+)").matcher(response.body);
                 if (!video.find()) throw new IOException("Sink did not provide video formats");
                 Log.i(TAG, "Receiver video capabilities: " + video.group(1) + "; RTP port=" + sinkRtpPort);
@@ -319,7 +306,7 @@ public class RTSPServer {
             }
         }
         
-        private void handleGetParameter(RTSPRequest request, String cseq) throws IOException {
+        private void handleGetParameter(RtspMessage request, String cseq) throws IOException {
             if (request.body != null) {
                 String responseBody = sessionManager.getParameters(request.body);
                 Map<String, String> headers = new HashMap<>();
@@ -342,7 +329,7 @@ public class RTSPServer {
             sendParameterRequest("SET_PARAMETER", body);
         }
         
-        private void handleSetParameter(RTSPRequest request, String cseq) throws IOException {
+        private void handleSetParameter(RtspMessage request, String cseq) throws IOException {
             if (request.body != null) {
                 sessionManager.setParameters(request.body);
             }
@@ -357,11 +344,11 @@ public class RTSPServer {
             Log.d(TAG, "Sent TRIGGER SETUP request");
         }
         
-        private void handleSetup(RTSPRequest request, String cseq) throws IOException {
+        private void handleSetup(RtspMessage request, String cseq) throws IOException {
             String transport = request.headers.get("Transport");
             java.util.regex.Matcher match = java.util.regex.Pattern.compile("client_port=(\\d+)(?:-(\\d+))?", java.util.regex.Pattern.CASE_INSENSITIVE)
                     .matcher(transport == null ? "" : transport);
-            if (!match.find() || Integer.parseInt(match.group(1)) != sinkRtpPort) {
+            if (!match.find() || RtspMessage.parseNumber(match.group(1), 65534) != sinkRtpPort) {
                 sendResponse("461 Unsupported Transport", cseq, null);
                 return;
             }
@@ -380,7 +367,7 @@ public class RTSPServer {
             sendResponse("200 OK", cseq, headers);
         }
         
-        private void handlePlay(RTSPRequest request, String cseq) throws IOException {
+        private void handlePlay(RtspMessage request, String cseq) throws IOException {
             String requestedSession = request.headers.get("Session");
             Map<String, String> headers = new HashMap<>();
             if (requestedSession != null) {
@@ -424,7 +411,7 @@ public class RTSPServer {
 
         private String sessionIdOnly(String value) { return value == null ? null : value.split(";", 2)[0].trim(); }
         
-        private void handlePause(RTSPRequest request, String cseq) throws IOException {
+        private void handlePause(RtspMessage request, String cseq) throws IOException {
             // The session stays alive while paused, so the keepalive keeps running.
             String sessionId = request.headers.get("Session");
             Map<String, String> headers = new HashMap<>();
@@ -436,7 +423,7 @@ public class RTSPServer {
             sessionManager.pauseStreaming();
         }
         
-        private void handleTeardown(RTSPRequest request, String cseq) throws IOException {
+        private void handleTeardown(RtspMessage request, String cseq) throws IOException {
             tornDown = true;
             stopKeepalive();
             sendResponse("200 OK", cseq, null);
@@ -450,7 +437,7 @@ public class RTSPServer {
         private void sendResponse(String status, String cseq, Map<String, String> headers, String body) throws IOException {
             StringBuilder response = new StringBuilder();
             response.append("RTSP/1.0 ").append(status).append("\r\n");
-            response.append("CSeq: ").append(cseq).append("\r\n");
+            if (cseq != null) response.append("CSeq: ").append(cseq).append("\r\n");
             
             if (headers != null) {
                 for (Map.Entry<String, String> entry : headers.entrySet()) {
@@ -471,22 +458,6 @@ public class RTSPServer {
                 writer.flush();
             }
             Log.d(TAG, "Sent response: " + status);
-        }
-    }
-    
-    private static class RTSPRequest {
-        String method;
-        String uri;
-        String version;
-        Map<String, String> headers;
-        String body;
-        
-        RTSPRequest(String method, String uri, String version, Map<String, String> headers, String body) {
-            this.method = method;
-            this.uri = uri;
-            this.version = version;
-            this.headers = headers;
-            this.body = body;
         }
     }
 }

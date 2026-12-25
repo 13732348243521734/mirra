@@ -66,11 +66,9 @@ public class WFDSessionManager {
             if (!line.trim().startsWith("wfd_client_rtp_ports:")) continue;
             String[] parts = line.substring(line.indexOf(':') + 1).trim().split("\\s+");
             if (parts.length < 2) continue;
-            try {
-                clientRtpPort = Integer.parseInt(parts[1]);
-            } catch (NumberFormatException e) {
-                Log.w(TAG, "Invalid receiver RTP port", e);
-            }
+            int port = RtspMessage.parseNumber(parts[1], 65534);
+            if (port > 0) clientRtpPort = port;
+            else Log.w(TAG, "Ignoring invalid receiver RTP port");
         }
     }
 
