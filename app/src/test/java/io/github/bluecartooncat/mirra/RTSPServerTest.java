@@ -159,6 +159,16 @@ public class RTSPServerTest {
         try (FakeSink sink = new FakeSink(server.getLocalPort(), "127.0.0.2")) { sink.startPlayback(); }
     }
 
+    @Test public void forwardsKeyFrameRequests() throws Exception {
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            assertEquals(200, sink.request("SET_PARAMETER", "", "wfd_idr_request\r\n").status);
+            assertEquals(1, session.count("keyframe"));
+            assertEquals(200, sink.request("SET_PARAMETER", "", "wfd_other: wfd_idr_request\r\n").status);
+            assertEquals(1, session.count("keyframe"));
+        }
+    }
+
     @Test public void rejectsPlayForUnknownSession() throws Exception {
         try (FakeSink sink = connect()) {
             sink.negotiate();

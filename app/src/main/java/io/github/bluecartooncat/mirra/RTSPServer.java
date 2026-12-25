@@ -10,6 +10,8 @@ import java.util.concurrent.Executors;
 public class RTSPServer {
     private static final String TAG = "RTSPServer";
     private static final int RTSP_PORT = 7236;
+    private static final java.util.regex.Pattern IDR_REQUEST =
+            java.util.regex.Pattern.compile("(?im)^[ \\t]*wfd_idr_request\\b");
     
     private ServerSocket serverSocket;
     private ExecutorService executorService;
@@ -396,9 +398,12 @@ public class RTSPServer {
         private void handleSetParameter(RtspMessage request, String cseq) throws IOException {
             if (request.body != null) {
                 sessionManager.setParameters(request.body);
+                if (IDR_REQUEST.matcher(request.body).find()) {
+                    Log.i(TAG, "Receiver requested a key frame");
+                    sessionManager.requestKeyFrame();
+                }
             }
             sendResponse("200 OK", cseq, null);
-            
         }
         
         private void sendTriggerSetup() throws IOException {

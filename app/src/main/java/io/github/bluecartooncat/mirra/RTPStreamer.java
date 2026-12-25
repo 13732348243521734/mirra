@@ -35,6 +35,7 @@ public class RTPStreamer {
     private final AtomicBoolean running = new AtomicBoolean();
     private volatile boolean paused;
     private volatile boolean keyFrameNeeded;
+    private volatile boolean keyFrameRequested;
     private final int[] continuity = new int[8192];
     private final int ssrc = new java.security.SecureRandom().nextInt();
     private int sequence;
@@ -129,9 +130,11 @@ public class RTPStreamer {
             while (running.get()) {
                 // Set while still paused, so no delta frame slips out on resume.
                 if (paused) waitingForKey = true;
-                if (keyFrameNeeded) {
+                if (keyFrameNeeded || keyFrameRequested) {
+                    // After a pause, hold back frames until the key frame arrives.
+                    if (keyFrameNeeded) waitingForKey = true;
                     keyFrameNeeded = false;
-                    waitingForKey = true;
+                    keyFrameRequested = false;
                     android.os.Bundle request = new android.os.Bundle();
                     request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
                     encoder.setParameters(request);
@@ -376,6 +379,9 @@ public class RTPStreamer {
             out.write(ts, 0, ts.length);
         }
     }
+
+    /** Asks the encoder for a key frame while the stream keeps running. */
+    public void requestKeyFrame() { keyFrameRequested = true; }
 
     /** Stops sending without ending the single-use screen capture; start() resumes. */
     public void pause() {

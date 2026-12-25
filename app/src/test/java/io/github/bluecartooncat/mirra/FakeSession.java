@@ -18,6 +18,7 @@ class FakeSession extends WFDSessionManager {
     @Override public void prepareTransport() { events.add("prepare"); }
     @Override public boolean startStreaming() { events.add("start"); return true; }
     @Override public void pauseStreaming() { events.add("pause"); }
+    @Override public void requestKeyFrame() { events.add("keyframe"); }
     @Override public void stopStreaming() { events.add("stop"); }
 
     int count(String event) {

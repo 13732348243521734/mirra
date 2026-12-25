@@ -121,6 +121,11 @@ public class WFDSessionManager {
         return streamer.start();
     }
 
+    /** The receiver lost picture data and needs a key frame to recover. */
+    public synchronized void requestKeyFrame() {
+        if (streamer != null) streamer.requestKeyFrame();
+    }
+
     public synchronized void pauseStreaming() {
         if (streamer != null) streamer.pause();
     }
