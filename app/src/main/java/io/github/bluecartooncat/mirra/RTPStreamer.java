@@ -33,6 +33,8 @@ public class RTPStreamer {
     private PlaybackAudioCapture audioCapture;
     private long nextAudioUs = -1;
     private final AtomicBoolean running = new AtomicBoolean();
+    private volatile boolean paused;
+    private volatile boolean keyFrameNeeded;
     private final int[] continuity = new int[8192];
     private final int ssrc = new java.security.SecureRandom().nextInt();
     private int sequence;
@@ -59,7 +61,14 @@ public class RTPStreamer {
     }
 
     public synchronized boolean start() {
-        if (running.get()) return true;
+        if (running.get()) {
+            if (paused) {
+                keyFrameNeeded = true;
+                paused = false;
+                Log.i(TAG, "Streaming resumed");
+            }
+            return true;
+        }
         projection = externalDisplay ? null : ProjectionService.takeProjection();
         if (!externalDisplay && projection == null) {
             Log.e(TAG, "No screen capture permission: tap Allow screen capture before connecting");
@@ -116,7 +125,17 @@ public class RTPStreamer {
         long lastStallLog = lastFrameNanos;
         try {
             InetAddress destination = InetAddress.getByName(clientIp);
+            boolean waitingForKey = false;
             while (running.get()) {
+                // Set while still paused, so no delta frame slips out on resume.
+                if (paused) waitingForKey = true;
+                if (keyFrameNeeded) {
+                    keyFrameNeeded = false;
+                    waitingForKey = true;
+                    android.os.Bundle request = new android.os.Bundle();
+                    request.putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0);
+                    encoder.setParameters(request);
+                }
                 int index = encoder.dequeueOutputBuffer(info, 10000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     MediaFormat f = encoder.getOutputFormat();
@@ -136,11 +155,15 @@ public class RTPStreamer {
                         if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) codecConfig = data;
                         else {
                             boolean key = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
-                            ByteArrayOutputStream accessUnit = new ByteArrayOutputStream();
-                            accessUnit.write(new byte[]{0, 0, 0, 1, 9, (byte) 0xf0});
-                            if (key && codecConfig != null) accessUnit.write(codecConfig);
-                            accessUnit.write(data);
-                            sendAccessUnit(destination, accessUnit.toByteArray(), info.presentationTimeUs, key);
+                            // Keep encoding while paused, but resume sending on a key frame.
+                            if (!paused && (key || !waitingForKey)) {
+                                waitingForKey = false;
+                                ByteArrayOutputStream accessUnit = new ByteArrayOutputStream();
+                                accessUnit.write(new byte[]{0, 0, 0, 1, 9, (byte) 0xf0});
+                                if (key && codecConfig != null) accessUnit.write(codecConfig);
+                                accessUnit.write(data);
+                                sendAccessUnit(destination, accessUnit.toByteArray(), info.presentationTimeUs, key);
+                            }
                         }
                     }
                     encoder.releaseOutputBuffer(index, false);
@@ -351,6 +374,14 @@ public class RTPStreamer {
             }
             System.arraycopy(payload, pos, ts, 4 + adapt, n); pos += n;
             out.write(ts, 0, ts.length);
+        }
+    }
+
+    /** Stops sending without ending the single-use screen capture; start() resumes. */
+    public void pause() {
+        if (running.get() && !paused) {
+            paused = true;
+            Log.i(TAG, "Streaming paused by receiver");
         }
     }
 

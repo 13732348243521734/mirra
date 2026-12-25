@@ -425,7 +425,7 @@ public class RTSPServer {
         private String sessionIdOnly(String value) { return value == null ? null : value.split(";", 2)[0].trim(); }
         
         private void handlePause(RTSPRequest request, String cseq) throws IOException {
-            stopKeepalive();
+            // The session stays alive while paused, so the keepalive keeps running.
             String sessionId = request.headers.get("Session");
             Map<String, String> headers = new HashMap<>();
             if (sessionId != null) {

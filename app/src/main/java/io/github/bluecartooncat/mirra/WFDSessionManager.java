@@ -124,14 +124,14 @@ public class WFDSessionManager {
     }
 
     public void pauseStreaming() {
+        if (streamer != null) streamer.pause();
+    }
+
+    public void stopStreaming() {
         if (streamer != null) {
             streamer.stop();
             streamer = null;
         }
-    }
-
-    public void stopStreaming() {
-        pauseStreaming();
         if (rtpSocket != null) { rtpSocket.close(); rtpSocket = null; }
         if (rtcpSocket != null) { rtcpSocket.close(); rtcpSocket = null; }
     }
