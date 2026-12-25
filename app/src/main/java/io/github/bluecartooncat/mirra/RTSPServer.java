@@ -17,6 +17,12 @@ public class RTSPServer {
     private ExecutorService executorService;
     private volatile boolean isRunning = false;
     private WFDSessionManager sessionManager;
+    private static final int SESSION_TIMEOUT_SECONDS = 30;
+    /** Three missed keepalives use up the session timeout announced in SETUP. */
+    private static final int MISSED_KEEPALIVES = 3;
+    private final long keepaliveIntervalMs;
+    /** Runs when a display vanishes during playback without ending the session. */
+    private final Runnable onConnectionLost;
     /** How long a reconnecting display may wait for its previous connection to shut down. */
     private static final long REPLACE_TIMEOUT_MS = 5000;
     private final Object clientLock = new Object();
@@ -29,21 +35,23 @@ public class RTSPServer {
     
     public RTSPServer(InetAddress bindAddress, InetAddress sinkAddress, boolean captureAudio, boolean externalDisplay, int disabledModes, boolean forceSinkLevels, VideoModePreferences.CustomMode customMode,
                       java.util.function.Consumer<VideoNegotiator.Selection> onPlaybackStarted,
-                      Runnable onNoCompatibleVideo, Runnable onBindFailed) {
+                      Runnable onNoCompatibleVideo, Runnable onBindFailed, Runnable onConnectionLost) {
         this(requireP2pAddress(bindAddress), sinkAddress, RTSP_PORT,
                 new WFDSessionManager(bindAddress, captureAudio, externalDisplay, disabledModes, forceSinkLevels, customMode, onPlaybackStarted),
-                onNoCompatibleVideo, onBindFailed);
+                onNoCompatibleVideo, onBindFailed, onConnectionLost, SESSION_TIMEOUT_SECONDS * 1000L / MISSED_KEEPALIVES);
     }
 
-    /** Lets tests supply the port and a session that needs no encoder. */
+    /** Lets tests supply the port, the keepalive interval and a session that needs no encoder. */
     RTSPServer(InetAddress bindAddress, InetAddress sinkAddress, int port, WFDSessionManager sessionManager,
-               Runnable onNoCompatibleVideo, Runnable onBindFailed) {
+               Runnable onNoCompatibleVideo, Runnable onBindFailed, Runnable onConnectionLost, long keepaliveIntervalMs) {
         this.bindAddress = bindAddress;
         this.sinkAddress = sinkAddress;
         this.port = port;
         this.sessionManager = sessionManager;
         this.onNoCompatibleVideo = onNoCompatibleVideo;
         this.onBindFailed = onBindFailed;
+        this.onConnectionLost = onConnectionLost;
+        this.keepaliveIntervalMs = keepaliveIntervalMs;
         executorService = Executors.newCachedThreadPool();
     }
 
@@ -97,7 +105,7 @@ public class RTSPServer {
     
     /** Only one connection, from the selected display, may control the screen. */
     private void handleClient(Socket socket) {
-        RTSPClientHandler client = new RTSPClientHandler(socket, sessionManager, onNoCompatibleVideo);
+        RTSPClientHandler client = new RTSPClientHandler(socket, sessionManager, onNoCompatibleVideo, keepaliveIntervalMs);
         if (!claimSession(client)) {
             Log.w(TAG, "Rejected an additional RTSP connection");
             closeQuietly(socket);
@@ -107,6 +115,10 @@ public class RTSPServer {
             executorService.execute(() -> {
                 try { client.run(); }
                 finally { releaseSession(client); }
+                if (client.playing && !client.tornDown && isRunning) {
+                    Log.w(TAG, "Display disappeared during playback");
+                    if (onConnectionLost != null) onConnectionLost.run();
+                }
             });
         } catch (java.util.concurrent.RejectedExecutionException e) {
             // stop() ran in between.
@@ -197,11 +209,15 @@ public class RTSPServer {
         private java.util.concurrent.ScheduledExecutorService keepalive;
         private volatile boolean tornDown;
         private volatile boolean playing;
+        private final long keepaliveIntervalMs;
+        private volatile long lastReceivedNanos;
+        private volatile boolean answersKeepalives;
         
-        public RTSPClientHandler(Socket socket, WFDSessionManager sessionManager, Runnable onNoCompatibleVideo) {
+        public RTSPClientHandler(Socket socket, WFDSessionManager sessionManager, Runnable onNoCompatibleVideo, long keepaliveIntervalMs) {
             this.socket = socket;
             this.sessionManager = sessionManager;
             this.onNoCompatibleVideo = onNoCompatibleVideo;
+            this.keepaliveIntervalMs = keepaliveIntervalMs;
         }
         
         @Override
@@ -225,6 +241,7 @@ public class RTSPServer {
                         throw e;
                     }
                     if (message == null) break;
+                    lastReceivedNanos = System.nanoTime();
                     
                     if (message.isResponse()) {
                         Log.i(TAG, "Received RTSP response: " + message.status);
@@ -323,6 +340,7 @@ public class RTSPServer {
         private void handleResponse(RtspMessage response) throws IOException {
             String responseCseq = response.headers.get("CSeq");
             if (responseCseq != null && keepaliveRequests.remove(responseCseq)) {
+                answersKeepalives = true;
                 if (response.status != 200) Log.w(TAG, "RTSP keepalive rejected: " + response.status);
                 return;
             }
@@ -430,7 +448,7 @@ public class RTSPServer {
             }
             sessionId = Long.toString(new java.security.SecureRandom().nextInt(Integer.MAX_VALUE - 1) + 1L);
             Map<String, String> headers = new HashMap<>();
-            headers.put("Session", sessionId + ";timeout=30");
+            headers.put("Session", sessionId + ";timeout=" + SESSION_TIMEOUT_SECONDS);
             String clientPorts = match.group(1) + (match.group(2) == null ? "" : "-" + match.group(2));
             headers.put("Transport", "RTP/AVP/UDP;unicast;client_port=" + clientPorts + ";server_port=5000-5001");
             sendResponse("200 OK", cseq, headers);
@@ -458,6 +476,13 @@ public class RTSPServer {
             if (keepalive != null) return;
             keepalive = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
             keepalive.scheduleAtFixedRate(() -> {
+                long silentMs = (System.nanoTime() - lastReceivedNanos) / 1_000_000;
+                // Tolerate displays that never answer keepalives at all.
+                if (answersKeepalives && silentMs >= MISSED_KEEPALIVES * keepaliveIntervalMs) {
+                    Log.w(TAG, "No answer from the display for " + silentMs + " ms");
+                    closeQuietly(socket);
+                    return;
+                }
                 try {
                     synchronized (writeLock) {
                         int sequence = ++cseq;
@@ -471,7 +496,7 @@ public class RTSPServer {
                     Log.w(TAG, "RTSP keepalive failed", e);
                     try { socket.close(); } catch (IOException ignored) { }
                 }
-            }, 10, 10, java.util.concurrent.TimeUnit.SECONDS);
+            }, keepaliveIntervalMs, keepaliveIntervalMs, java.util.concurrent.TimeUnit.MILLISECONDS);
         }
 
         private void stopKeepalive() {

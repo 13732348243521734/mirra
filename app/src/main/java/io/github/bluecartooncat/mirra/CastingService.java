@@ -129,6 +129,9 @@ public class CastingService extends Service {
                         }), () -> handler.post(() -> {
                             if (sessionActive && !stopping)
                                 stopInternal(getString(R.string.connection_failed), getString(R.string.connection_bind_failed));
+                        }), () -> handler.post(() -> {
+                            if (sessionActive && !stopping)
+                                stopInternal(getString(R.string.casting_ended), getString(R.string.display_disconnected));
                         }));
                 server.start();
                 status(getString(R.string.connected), getString(R.string.connected_to, deviceName), true);

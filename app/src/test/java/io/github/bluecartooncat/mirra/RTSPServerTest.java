@@ -10,12 +10,14 @@ import org.junit.Test;
 import java.net.InetAddress;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 public class RTSPServerTest {
     private final FakeSession session = new FakeSession();
     private final List<Throwable> crashes = new CopyOnWriteArrayList<>();
     private Thread.UncaughtExceptionHandler previousHandler;
+    private final AtomicInteger lost = new AtomicInteger();
     private RTSPServer server;
 
     @Before public void startServer() throws Exception {
@@ -25,8 +27,10 @@ public class RTSPServerTest {
         startServer(null);
     }
 
-    private void startServer(InetAddress sinkAddress) throws Exception {
-        server = new RTSPServer(InetAddress.getLoopbackAddress(), sinkAddress, 0, session, null, null);
+    private void startServer(InetAddress sinkAddress) throws Exception { startServer(sinkAddress, 60_000); }
+
+    private void startServer(InetAddress sinkAddress, long keepaliveIntervalMs) throws Exception {
+        server = new RTSPServer(InetAddress.getLoopbackAddress(), sinkAddress, 0, session, null, null, lost::incrementAndGet, keepaliveIntervalMs);
         server.start();
         await("server is listening", () -> server.getLocalPort() > 0);
     }
@@ -167,6 +171,58 @@ public class RTSPServerTest {
             assertEquals(200, sink.request("SET_PARAMETER", "", "wfd_other: wfd_idr_request\r\n").status);
             assertEquals(1, session.count("keyframe"));
         }
+    }
+
+    @Test public void reportsDisplayThatStopsAnswering() throws Exception {
+        server.stop();
+        startServer(null, 200);
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            for (int i = 0; i < 6; i++) sink.reply(sink.expect("GET_PARAMETER"), null);
+            assertEquals(0, lost.get());
+            // The socket stays open, as if the display had left the radio range.
+            await("loss is reported", () -> lost.get() == 1);
+            assertTrue(session.count("stop") > 0);
+        }
+    }
+
+    @Test public void keepsDisplayThatNeverAnswersKeepalives() throws Exception {
+        server.stop();
+        startServer(null, 50);
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            for (int i = 0; i < 12; i++) sink.expect("GET_PARAMETER");
+            assertEquals(0, lost.get());
+        }
+    }
+
+    @Test public void keepaliveContinuesWhilePaused() throws Exception {
+        server.stop();
+        startServer(null, 200);
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            assertEquals(200, sink.request("PAUSE", "", null).status);
+            for (int i = 0; i < 5; i++) sink.reply(sink.expect("GET_PARAMETER"), null);
+            sink.play();
+            assertEquals(0, lost.get());
+        }
+    }
+
+    @Test public void reportsDroppedConnectionButNotRegularEnd() throws Exception {
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            assertEquals(200, sink.request("TEARDOWN", "", null).status);
+            sink.assertClosed();
+        }
+        try (FakeSink sink = connect()) { sink.startPlayback(); }
+        await("loss is reported", () -> lost.get() > 0);
+        try (FakeSink sink = connect()) {
+            sink.startPlayback();
+            server.stop();
+            sink.assertClosed();
+        }
+        Thread.sleep(200);
+        assertEquals(1, lost.get());
     }
 
     @Test public void rejectsPlayForUnknownSession() throws Exception {
